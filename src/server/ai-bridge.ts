@@ -69,7 +69,7 @@ export function createAiBridgeMiddleware(opts: { ssrLoad?: (id: string) => Promi
     if (pathname.startsWith('/api/payments/') || pathname.startsWith('/api/content-access/')) {
       try {
         const rel = pathname.replace(/^\/api\//, '').replace(/\/$/, '');
-        const modPath = path.resolve(process.cwd(), 'api', `${rel}.ts`);
+        const modPath = path.resolve(process.cwd(), 'src/server/api-routes', `${rel}.ts`);
         const mod = opts.ssrLoad
           ? await opts.ssrLoad(modPath)
           : await import(/* @vite-ignore */ pathToFileURL(modPath).href);
