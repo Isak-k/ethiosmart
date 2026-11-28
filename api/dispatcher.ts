@@ -94,16 +94,17 @@ const routeRegistry: Record<string, (req: any, res: any) => any> = {
 /**
  * Normalize route path for case-insensitive lookup
  *
- * Input:  /api/payments/submitPayment
- *         OR just payments/submitPayment
- *         OR ai/generate-batch
+ * Input:  /api/dispatcher/payments/submitPayment (from Vercel rewrite)
+ *         OR /api/payments/submitPayment (direct request)
+ *         OR payments/submitpayment
  *
  * Output: payments/submitpayment (lowercase, no slashes)
  */
 function normalizeRoutePath(path: string): string {
   return path
-    .replace(/^\/api\//, '') // Strip leading /api/
-    .replace(/^\//, '') // Strip any leading slash
+    .replace(/^\/api\/dispatcher/, '') // Strip /api/dispatcher (Vercel rewrite)
+    .replace(/^\/api\//, '') // Strip leading /api/ (fallback)
+    .replace(/^\//, '') // Strip any remaining leading slash
     .replace(/\/$/, '') // Strip trailing slash
     .toLowerCase() // Normalize to lowercase
     .replace(/_/g, ''); // Remove underscores (camelCase → lowercase)
@@ -121,14 +122,26 @@ export default async function dispatcher(
   try {
     // Extract route from URL path
     // Vercel sets req.url as the full path after the domain
-    // Examples: /api/payments/submitPayment, /api/ai/generate-batch
+    // Examples: /api/dispatcher/payments/submitPayment, /api/ai/generate-batch
     const url = req.url || '/';
     const normalized = normalizeRoutePath(url);
+
+    console.log('[Dispatcher]', {
+      url,
+      normalized,
+      method: req.method,
+      timestamp: new Date().toISOString(),
+    });
 
     // Look up handler in registry
     const handler = routeRegistry[normalized];
 
     if (!handler) {
+      console.warn('[Dispatcher] Route not found', {
+        url,
+        normalized,
+        availableRoutes: Object.keys(routeRegistry).slice(0, 5),
+      });
       res.status(404).json({
         error: 'API endpoint not found',
         code: 'not-found',
