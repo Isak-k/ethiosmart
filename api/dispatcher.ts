@@ -13,7 +13,8 @@
  * No dynamic filesystem imports—route registry is explicit and bundler-safe.
  */
 
-import type { VercelRequest, VercelResponse } from '@vercel/node';
+// Vercel serverless function dispatcher
+// req/res types are native Node.js http types when running on Vercel
 
 // Import all route handlers
 import generateBatchHandler from '../src/server/api-routes/ai/generate-batch.js';
@@ -56,7 +57,7 @@ import uploadReceiptDevHandler from '../src/server/api-routes/payments/uploadRec
  * - ✅ Auditable (all 22 routes listed here)
  * - ✅ Secure (no path traversal risk)
  */
-const routeRegistry: Record<string, (req: VercelRequest, res: VercelResponse) => any> = {
+const routeRegistry: Record<string, (req: any, res: any) => any> = {
   // AI endpoints
   'ai/generate-batch': generateBatchHandler,
   'ai/provider-status': providerStatusHandler,
@@ -114,8 +115,8 @@ function normalizeRoutePath(path: string): string {
  * Receives request, routes to handler, preserves response type.
  */
 export default async function dispatcher(
-  req: VercelRequest,
-  res: VercelResponse
+  req: any,
+  res: any
 ): Promise<void> {
   try {
     // Extract route from URL path
