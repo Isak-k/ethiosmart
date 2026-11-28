@@ -1,6 +1,6 @@
-﻿import * as payments from '';
-import { admin } from '';
-import { createHandler } from '';
+import * as payments from '../_lib/payments-core.js';
+import { admin } from '../_lib/firebase-admin.js';
+import { createHandler } from '../_lib/http.js';
 
 export default createHandler(async (req, _res, ctx) => {
   return await payments.reviewPayment(ctx.db, admin, ctx.uid, ctx.profile, req.body);

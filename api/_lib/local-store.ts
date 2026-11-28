@@ -1,6 +1,6 @@
-﻿import fs from 'fs';
+import fs from 'fs';
 import path from 'path';
-import { defaultSettings } from '';
+import { defaultSettings } from './payment-shared.js';
 
 const DATA_DIR = path.resolve(process.cwd(), '.data');
 
