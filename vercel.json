@@ -1,12 +1,8 @@
 {
   "rewrites": [
     {
-      "source": "/api/(.*)",
-      "destination": "/api/dispatcher/$1"
-    },
-    {
-      "source": "/(.*)",
-      "destination": "/index.html"
+      "source": "/api/:catchall*",
+      "destination": "/api/dispatcher?path=:catchall*"
     }
   ]
 }

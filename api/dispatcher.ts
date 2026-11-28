@@ -94,17 +94,25 @@ const routeRegistry: Record<string, (req: any, res: any) => any> = {
 /**
  * Normalize route path for case-insensitive lookup
  *
- * Input:  /api/dispatcher/payments/submitPayment (from Vercel rewrite)
- *         OR /api/payments/submitPayment (direct request)
- *         OR payments/submitpayment
+ * Input can come from:
+ * 1. req.url with query string (from Vercel rewrite): `/api/dispatcher?path=payments/getPaymentSettings`
+ * 2. req.url with path (direct request): `/api/dispatcher/payments/getPaymentSettings`
+ * 3. req.query.path (parsed query string): `payments/getPaymentSettings`
  *
- * Output: payments/submitpayment (lowercase, no slashes)
+ * Output: payments/getpaymentssettings (lowercase, normalized)
  */
-function normalizeRoutePath(path: string): string {
-  return path
-    .replace(/^\/api\/dispatcher/, '') // Strip /api/dispatcher (Vercel rewrite)
-    .replace(/^\/api\//, '') // Strip leading /api/ (fallback)
-    .replace(/^\//, '') // Strip any remaining leading slash
+function normalizeRoutePath(urlOrPath: string, queryPath?: string): string {
+  // If we have an explicit query path parameter, use that
+  if (queryPath) {
+    return queryPath.toLowerCase().replace(/_/g, '');
+  }
+
+  // Otherwise parse from URL
+  return urlOrPath
+    .replace(/^\/api\/dispatcher\/?/, '') // Strip /api/dispatcher/ prefix
+    .replace(/^\/api\//, '') // Strip /api/ prefix
+    .replace(/^\//, '') // Strip any leading slash
+    .split('?')[0] // Remove query string
     .replace(/\/$/, '') // Strip trailing slash
     .toLowerCase() // Normalize to lowercase
     .replace(/_/g, ''); // Remove underscores (camelCase → lowercase)
@@ -120,6 +128,19 @@ export default async function dispatcher(
   res: any
 ): Promise<void> {
   try {
+    // Extract route from URL path BEFORE anything else
+    // Vercel rewrites /api/payments/X to /api/dispatcher/payments/X
+    // So req.url will be /api/dispatcher/payments/X or just /api/dispatcher with query string
+    const rawUrl = req.url || '/';
+    const queryPath = req.query?.path || req.query?.route;
+    
+    console.log('[Dispatcher] Raw request:', {
+      url: rawUrl,
+      method: req.method,
+      query: req.query,
+      queryPath,
+    });
+
     // Set CORS headers
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
@@ -131,15 +152,12 @@ export default async function dispatcher(
       return;
     }
 
-    // Extract route from URL path
-    // Vercel sets req.url as the full path after the domain
-    // Examples: /api/dispatcher/payments/submitPayment, /api/ai/generate-batch
-    const url = req.url || '/';
-    const normalized = normalizeRoutePath(url);
+    const normalized = normalizeRoutePath(rawUrl, queryPath);
 
-    console.log('[Dispatcher]', {
-      url,
+    console.log('[Dispatcher] Routing:', {
+      url: rawUrl,
       normalized,
+      queryPath,
       method: req.method,
       timestamp: new Date().toISOString(),
     });
