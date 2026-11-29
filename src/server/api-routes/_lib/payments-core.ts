@@ -98,17 +98,26 @@ function validateDiscountSettings(raw: any): any {
 }
 
 export async function getPaymentSettings(db: FirebaseFirestore.Firestore) {
+  // In production, Firestore is required. In development, local store is acceptable fallback.
+  const isProduction = process.env.NODE_ENV === 'production';
+  
   let settings: any = null;
   try {
     if (db) {
       const snap = await db.doc(SETTINGS_PATH).get();
       if (snap.exists) settings = snap.data();
     }
-  } catch (err: any) {
-    console.warn('Could not read payment settings from Firestore, checking local store:', err?.message || err);
+  } catch (firestoreError: any) {
+    console.error('Could not read payment settings from Firestore:', firestoreError?.message || firestoreError);
+    if (isProduction) {
+      throw err('unavailable', 'Payment system is temporarily unavailable. Please try again later.', 503);
+    }
   }
 
   if (!settings) {
+    if (isProduction) {
+      throw err('unavailable', 'Payment system is temporarily unavailable. Please try again later.', 503);
+    }
     settings = getLocalPaymentSettings();
   }
 
@@ -138,15 +147,27 @@ export async function quotePaymentDiscount(
   profile: FirebaseFirestore.DocumentData,
   data: any
 ) {
+  const isProduction = process.env.NODE_ENV === 'production';
+  
   let settings: any = null;
   try {
     if (db) {
       const settingsSnap = await db.doc(SETTINGS_PATH).get();
       if (settingsSnap.exists) settings = settingsSnap.data();
     }
-  } catch {}
+  } catch (firestoreError: any) {
+    console.error('Could not read payment settings from Firestore:', firestoreError?.message || firestoreError);
+    if (isProduction) {
+      throw err('unavailable', 'Payment system is temporarily unavailable. Please try again later.', 503);
+    }
+  }
 
-  if (!settings) settings = getLocalPaymentSettings();
+  if (!settings) {
+    if (isProduction) {
+      throw err('unavailable', 'Payment system is temporarily unavailable. Please try again later.', 503);
+    }
+    settings = getLocalPaymentSettings();
+  }
 
   if (settings.enabled === false || Number(settings.priceEtb) <= 0) {
     throw err('failed-precondition', 'Payments are not configured yet.', 412);
@@ -158,8 +179,8 @@ export async function quotePaymentDiscount(
       { uid, email: cleanString(profile.email, 254) },
       data?.discountCode
     );
-  } catch (error: any) {
-    throw err('invalid-argument', error?.message || 'Discount could not be applied.');
+  } catch (discountError: any) {
+    throw err('invalid-argument', discountError?.message || 'Discount could not be applied.');
   }
 }
 
@@ -210,6 +231,8 @@ export async function submitPayment(
   profile: FirebaseFirestore.DocumentData,
   data: any
 ) {
+  const isProduction = process.env.NODE_ENV === 'production';
+  
   const paymentId = cleanString(data?.paymentId, 80);
   const methodId = cleanString(data?.methodId, 80);
   const receiptUrl = cleanString(data?.receiptUrl, 1500);
@@ -231,14 +254,26 @@ export async function submitPayment(
       const snap = await db.doc(SETTINGS_PATH).get();
       if (snap.exists) settings = snap.data();
     }
-  } catch {}
-  if (!settings) settings = getLocalPaymentSettings();
+  } catch (firestoreError: any) {
+    console.error('Could not read payment settings from Firestore:', firestoreError?.message || firestoreError);
+    if (isProduction) {
+      throw err('unavailable', 'Payment system is temporarily unavailable. Please try again later.', 503);
+    }
+  }
+  
+  if (!settings) {
+    if (isProduction) {
+      throw err('unavailable', 'Payment system is temporarily unavailable. Please try again later.', 503);
+    }
+    settings = getLocalPaymentSettings();
+  }
 
   if (settings.enabled === false || Number(settings.priceEtb) <= 0) {
     throw err('failed-precondition', 'Payments are not configured yet. Please contact the administrator.', 412);
   }
   const method = (settings.paymentMethods || []).find((item: any) => item.id === methodId && item.enabled);
   if (!method) throw err('invalid-argument', 'This payment method is not available.');
+  
   let discountQuote;
   try {
     discountQuote = calculatePaymentDiscount(
@@ -247,14 +282,28 @@ export async function submitPayment(
       { uid, email: cleanString(profile.email, 254) },
       data?.discountCode
     );
-  } catch (error: any) {
-    throw err('invalid-argument', error?.message || 'Discount could not be applied.');
+  } catch (discountError: any) {
+    throw err('invalid-argument', discountError?.message || 'Discount could not be applied.');
   }
 
-  const rawAmountPaid = Number(data?.amountPaid);
-  const amountPaid = Number.isFinite(rawAmountPaid) && rawAmountPaid > 0 ? rawAmountPaid : discountQuote.finalAmountEtb;
-  if (!Number.isFinite(amountPaid) || amountPaid <= 0 || amountPaid > 10000000) {
+  // ✅ CRITICAL FIX: Use server-computed authoritative amount, not client-provided amount
+  // The client amount is only informational. The authoritative amount is always discountQuote.finalAmountEtb.
+  // This prevents students from manipulating the amount to pay less than owed.
+  const authoritativeAmountEtb = discountQuote.finalAmountEtb;
+  
+  // Validate the submitted amount matches the authoritative amount (with small tolerance for rounding)
+  const clientAmountPaid = Number(data?.amountPaid);
+  if (!Number.isFinite(clientAmountPaid) || clientAmountPaid <= 0) {
     throw err('invalid-argument', 'Invalid payable amount.');
+  }
+  
+  // Allow ±0.01 ETB tolerance for floating-point rounding errors, but flag significant mismatches
+  const amountDifference = Math.abs(clientAmountPaid - authoritativeAmountEtb);
+  if (amountDifference > 0.01) {
+    throw err('invalid-argument', 
+      `Amount mismatch: you submitted ${clientAmountPaid} ETB but the correct amount is ${authoritativeAmountEtb} ETB. ` +
+      `Please refresh and try again.`
+    );
   }
 
   const mode = settings.mode === 'sandbox' ? 'sandbox' : 'production';
@@ -273,8 +322,8 @@ export async function submitPayment(
     originalPriceEtb: discountQuote.originalPriceEtb,
     discountEtb: discountQuote.discountEtb,
     discountSnapshot: discountQuote.discount,
-    expectedAmountEtb: discountQuote.finalAmountEtb,
-    amountPaidEtb: amountPaid,
+    expectedAmountEtb: authoritativeAmountEtb,  // ✅ Store server-computed authoritative amount
+    amountPaidEtb: authoritativeAmountEtb,      // ✅ Always use authoritative amount
     currency: 'ETB',
     receiptUrl,
     receiptPublicId,
@@ -286,73 +335,89 @@ export async function submitPayment(
     rejectionReason: null,
   };
 
-  try {
-    if (db) {
-      const storage = getPaymentStorageCollections(mode);
-      const paymentRef = db.collection(storage.payments).doc(paymentId);
-      const accountRef = db.collection(storage.accounts).doc(uid);
-      const productionAccountRef = db.collection('paymentAccounts').doc(uid);
-      const sandboxAccountRef = db.collection('sandboxPaymentAccounts').doc(uid);
-      const duplicateRef = fingerprint ? db.collection(storage.fingerprints).doc(fingerprint) : null;
-      const userRef = db.collection('users').doc(uid);
-
-      await db.runTransaction(async (tx) => {
-        const [productionAccountSnap, sandboxAccountSnap, paymentSnap, duplicateSnap, userSnap] = await Promise.all([
-          tx.get(productionAccountRef),
-          tx.get(sandboxAccountRef),
-          tx.get(paymentRef),
-          duplicateRef ? tx.get(duplicateRef) : Promise.resolve(null),
-          tx.get(userRef),
-        ]);
-        const productionAccount = productionAccountSnap.data() || {};
-        const sandboxAccount = sandboxAccountSnap.data() || {};
-        if (productionAccount.paymentAccess?.lifetime === true || userSnap.data()?.paymentAccess?.lifetime === true) {
-          throw err('already-exists', 'Your account already has lifetime access.', 409);
-        }
-        if (productionAccount.pendingPaymentId || sandboxAccount.pendingPaymentId) {
-          throw err('already-exists', 'You already have a pending payment. Please wait for its review.', 409);
-        }
-        if (paymentSnap.exists) throw err('already-exists', 'This payment request already exists.', 409);
-        if (duplicateSnap?.exists) throw err('already-exists', 'This receipt appears to have been submitted before.', 409);
-
-        tx.set(paymentRef, {
-          ...paymentRecord,
-          submittedAt: admin.firestore.FieldValue.serverTimestamp(),
-        });
-        tx.set(
-          accountRef,
-          { pendingPaymentId: paymentId, paymentStatus: 'Pending', updatedAt: admin.firestore.FieldValue.serverTimestamp() },
-          { merge: true }
-        );
-        if (duplicateRef && fingerprint) {
-          tx.create(duplicateRef, { paymentId, userId: uid, createdAt: admin.firestore.FieldValue.serverTimestamp() });
-        }
-      });
-      return { paymentId, status: 'Pending' };
-    }
-  } catch (dbErr: any) {
-    if (dbErr instanceof ApiError) throw dbErr;
-    console.warn('Firestore transaction failed, saving to local store:', dbErr?.message || dbErr);
+  // ✅ CRITICAL FIX: In production, Firestore transaction MUST succeed. No fallback to local storage.
+  if (!db) {
+    throw err('unavailable', 'Payment system is temporarily unavailable. Please try again later.', 503);
   }
 
-  // Local store fallback
-  const localPayments = getLocalPayments();
-  saveLocalPayments([paymentRecord, ...localPayments.filter((p: any) => p.paymentId !== paymentId)]);
-  const accounts = getLocalAccounts();
-  accounts[uid] = { ...(accounts[uid] || {}), pendingPaymentId: paymentId, paymentStatus: 'Pending', updatedAt: new Date().toISOString() };
-  saveLocalAccounts(accounts);
+  const storage = getPaymentStorageCollections(mode);
+  const paymentRef = db.collection(storage.payments).doc(paymentId);
+  const accountRef = db.collection(storage.accounts).doc(uid);
+  const productionAccountRef = db.collection('paymentAccounts').doc(uid);
+  const sandboxAccountRef = db.collection('sandboxPaymentAccounts').doc(uid);
+  const duplicateRef = fingerprint ? db.collection(storage.fingerprints).doc(fingerprint) : null;
+  const userRef = db.collection('users').doc(uid);
 
-  return { paymentId, status: 'Pending' };
+  try {
+    await db.runTransaction(async (tx) => {
+      const [productionAccountSnap, sandboxAccountSnap, paymentSnap, duplicateSnap, userSnap] = await Promise.all([
+        tx.get(productionAccountRef),
+        tx.get(sandboxAccountRef),
+        tx.get(paymentRef),
+        duplicateRef ? tx.get(duplicateRef) : Promise.resolve(null),
+        tx.get(userRef),
+      ]);
+      const productionAccount = productionAccountSnap.data() || {};
+      const sandboxAccount = sandboxAccountSnap.data() || {};
+      if (productionAccount.paymentAccess?.lifetime === true || userSnap.data()?.paymentAccess?.lifetime === true) {
+        throw err('already-exists', 'Your account already has lifetime access.', 409);
+      }
+      if (productionAccount.pendingPaymentId || sandboxAccount.pendingPaymentId) {
+        throw err('already-exists', 'You already have a pending payment. Please wait for its review.', 409);
+      }
+      if (paymentSnap.exists) throw err('already-exists', 'This payment request already exists.', 409);
+      if (duplicateSnap?.exists) throw err('already-exists', 'This receipt appears to have been submitted before.', 409);
+
+      tx.set(paymentRef, {
+        ...paymentRecord,
+        submittedAt: admin.firestore.FieldValue.serverTimestamp(),
+      });
+      tx.set(
+        accountRef,
+        { pendingPaymentId: paymentId, paymentStatus: 'Pending', updatedAt: admin.firestore.FieldValue.serverTimestamp() },
+        { merge: true }
+      );
+      if (duplicateRef && fingerprint) {
+        tx.create(duplicateRef, { paymentId, userId: uid, createdAt: admin.firestore.FieldValue.serverTimestamp() });
+      }
+    });
+    return { paymentId, status: 'Pending' };
+  } catch (transactionError: any) {
+    if (transactionError instanceof ApiError) throw transactionError;
+    
+    // ✅ CRITICAL FIX: In production, Firestore failure is fatal. Never fallback to local store.
+    console.error('Firestore transaction failed:', transactionError?.message || transactionError);
+    if (isProduction) {
+      throw err('unavailable', 'Payment submission failed. Please check your internet and try again.', 503);
+    }
+    
+    // ⚠️ Development fallback only
+    console.warn('Using local store fallback for payment submission (development mode only)');
+    const localPayments = getLocalPayments();
+    saveLocalPayments([paymentRecord, ...localPayments.filter((p: any) => p.paymentId !== paymentId)]);
+    const accounts = getLocalAccounts();
+    accounts[uid] = { ...(accounts[uid] || {}), pendingPaymentId: paymentId, paymentStatus: 'Pending', updatedAt: new Date().toISOString() };
+    saveLocalAccounts(accounts);
+
+    return { paymentId, status: 'Pending' };
+  }
 }
 
 export async function getMyPayment(db: FirebaseFirestore.Firestore, uid: string) {
+  const isProduction = process.env.NODE_ENV === 'production';
+  
   let settings: FirebaseFirestore.DocumentData = defaultSettings();
   try {
     if (db) {
       const settingsSnap = await db.doc(SETTINGS_PATH).get();
       if (settingsSnap.exists) settings = settingsSnap.data() || defaultSettings();
     }
-  } catch {}
+  } catch (firestoreError: any) {
+    console.error('Could not read payment settings from Firestore:', firestoreError?.message || firestoreError);
+    if (isProduction) {
+      throw err('unavailable', 'Payment system is temporarily unavailable. Please try again later.', 503);
+    }
+  }
   const mode = settings.mode === 'sandbox' ? 'sandbox' : 'production';
 
   try {
@@ -397,11 +462,15 @@ export async function getMyPayment(db: FirebaseFirestore.Firestore, uid: string)
       }
       return { paymentAccess: permanentAccess, paymentStatus: selectedAccount.paymentStatus || null, payment };
     }
-  } catch (err: any) {
-    console.warn('Firestore getMyPayment failed, reading local store:', err?.message || err);
+  } catch (firestoreReadError: any) {
+    console.error('Firestore getMyPayment failed:', firestoreReadError?.message || firestoreReadError);
+    if (isProduction) {
+      throw err('unavailable', 'Payment system is temporarily unavailable. Please try again later.', 503);
+    }
   }
 
-  // Local store fallback
+  // ⚠️ Development fallback only
+  console.warn('Using local store fallback for getMyPayment (development mode only)');
   const accounts = getLocalAccounts();
   const userAccount = accounts[uid] || {};
   const localPayments = getLocalPayments();
@@ -418,6 +487,8 @@ export async function getPaymentAdminData(
   profile: FirebaseFirestore.DocumentData,
   data: any
 ) {
+  const isProduction = process.env.NODE_ENV === 'production';
+  
   requireAdminProfile(profile);
   const limit = Math.min(Math.max(Number(data?.limit) || 100, 1), 300);
   const status = cleanString(data?.status, 20);
@@ -428,7 +499,12 @@ export async function getPaymentAdminData(
       const settingsSnap = await db.doc(SETTINGS_PATH).get();
       if (settingsSnap.exists) liveSettings = settingsSnap.data() || liveSettings;
     }
-  } catch {}
+  } catch (firestoreError: any) {
+    console.error('Could not read payment settings from Firestore:', firestoreError?.message || firestoreError);
+    if (isProduction) {
+      throw err('unavailable', 'Payment system is temporarily unavailable. Please try again later.', 503);
+    }
+  }
 
   const mode = liveSettings?.mode === 'sandbox' ? 'sandbox' : 'production';
   const paymentCollection = mode === 'sandbox' ? 'sandboxPayments' : 'payments';
@@ -447,8 +523,8 @@ export async function getPaymentAdminData(
           query.get(),
           db.collection(paymentCollection).orderBy('submittedAt', 'desc').limit(2000).get(),
         ]);
-      } catch (err: any) {
-        console.warn('Index query failed, falling back to ordered collection scan with in-memory filtering:', err?.message || err);
+      } catch (indexError: any) {
+        console.warn('Index query failed, falling back to ordered collection scan with in-memory filtering:', indexError?.message || indexError);
         allPaymentsSnap = await db.collection(paymentCollection).orderBy('submittedAt', 'desc').limit(2000).get();
         const all = allPaymentsSnap.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
         const filtered = status && ['Pending', 'Approved', 'Rejected'].includes(status)
@@ -480,11 +556,15 @@ export async function getPaymentAdminData(
       });
       return { payments, totals, settings: liveSettings };
     }
-  } catch (err: any) {
-    console.warn('Firestore read failed in getPaymentAdminData, reading local store:', err?.message || err);
+  } catch (firestoreReadError: any) {
+    console.error('Firestore read failed in getPaymentAdminData:', firestoreReadError?.message || firestoreReadError);
+    if (isProduction) {
+      throw err('unavailable', 'Payment system is temporarily unavailable. Please try again later.', 503);
+    }
   }
 
-  // Local store fallback
+  // ⚠️ Development fallback only
+  console.warn('Using local store fallback for getPaymentAdminData (development mode only)');
   const local = getLocalPayments();
   const filtered = status && ['Pending', 'Approved', 'Rejected'].includes(status)
     ? local.filter((p: any) => p.status === status)
@@ -509,6 +589,8 @@ export async function reviewPayment(
   profile: FirebaseFirestore.DocumentData,
   data: any
 ) {
+  const isProduction = process.env.NODE_ENV === 'production';
+  
   const reviewer = requireAdminProfile(profile, true);
   const paymentId = cleanString(data?.paymentId, 80);
   const decision = cleanString(data?.decision, 20) as PaymentStatus;
@@ -520,80 +602,92 @@ export async function reviewPayment(
     throw err('invalid-argument', 'A rejection reason is required.');
   }
 
-  try {
-    if (db) {
-      const productionRef = db.collection('payments').doc(paymentId);
-      const sandboxRef = db.collection('sandboxPayments').doc(paymentId);
+  // ✅ CRITICAL FIX: In production, Firestore transaction MUST succeed. No fallback to local storage.
+  if (!db) {
+    throw err('unavailable', 'Payment system is temporarily unavailable. Please try again later.', 503);
+  }
 
-      await db.runTransaction(async (tx) => {
-        const [productionSnap, sandboxSnap] = await Promise.all([tx.get(productionRef), tx.get(sandboxRef)]);
-        const isSandbox = !productionSnap.exists && sandboxSnap.exists;
-        const paymentRef = isSandbox ? sandboxRef : productionRef;
-        const snap = isSandbox ? sandboxSnap : productionSnap;
-        if (!snap.exists) throw err('not-found', 'Payment not found.', 404);
-        const payment = snap.data()!;
-        if (payment.status !== 'Pending') throw err('failed-precondition', 'This payment has already been reviewed.', 412);
-        const accountRef = db.collection(isSandbox ? 'sandboxPaymentAccounts' : 'paymentAccounts').doc(payment.userId);
-        const decisionData = {
-          status: decision,
-          reviewedAt: admin.firestore.FieldValue.serverTimestamp(),
-          reviewedBy: uid,
-          reviewerName: cleanString(reviewer.fullName || reviewer.full_name || 'Admin', 120),
-          rejectionReason: decision === 'Rejected' ? reason : null,
-        };
-        tx.update(paymentRef, decisionData);
+  const productionRef = db.collection('payments').doc(paymentId);
+  const sandboxRef = db.collection('sandboxPayments').doc(paymentId);
+
+  try {
+    await db.runTransaction(async (tx) => {
+      const [productionSnap, sandboxSnap] = await Promise.all([tx.get(productionRef), tx.get(sandboxRef)]);
+      const isSandbox = !productionSnap.exists && sandboxSnap.exists;
+      const paymentRef = isSandbox ? sandboxRef : productionRef;
+      const snap = isSandbox ? sandboxSnap : productionSnap;
+      if (!snap.exists) throw err('not-found', 'Payment not found.', 404);
+      const payment = snap.data()!;
+      if (payment.status !== 'Pending') throw err('failed-precondition', 'This payment has already been reviewed.', 412);
+      
+      const accountRef = db.collection(isSandbox ? 'sandboxPaymentAccounts' : 'paymentAccounts').doc(payment.userId);
+      const decisionData = {
+        status: decision,
+        reviewedAt: admin.firestore.FieldValue.serverTimestamp(),
+        reviewedBy: uid,
+        reviewerName: cleanString(reviewer.fullName || reviewer.full_name || 'Admin', 120),
+        rejectionReason: decision === 'Rejected' ? reason : null,
+      };
+      tx.update(paymentRef, decisionData);
+      tx.set(
+        accountRef,
+        {
+          pendingPaymentId: admin.firestore.FieldValue.delete(),
+          lastPaymentId: paymentId,
+          paymentStatus: decision,
+          // ✅ CRITICAL FIX: Only grant access on approved PRODUCTION payments
+          ...(decision === 'Approved' && !isSandbox
+            ? { paymentAccess: { lifetime: true, source: 'payment', grantedAt: admin.firestore.FieldValue.serverTimestamp(), paymentId } }
+            : {}),
+          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+      // ✅ Also update users collection for consistency (atomic with account update)
+      if (decision === 'Approved' && !isSandbox) {
         tx.set(
-          accountRef,
-          {
-            pendingPaymentId: admin.firestore.FieldValue.delete(),
-            lastPaymentId: paymentId,
-            paymentStatus: decision,
-            ...(decision === 'Approved' && !isSandbox
-              ? { paymentAccess: { lifetime: true, source: 'payment', grantedAt: admin.firestore.FieldValue.serverTimestamp(), paymentId } }
-              : {}),
-            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-          },
+          db.collection('users').doc(payment.userId),
+          { paymentAccess: { lifetime: true, source: 'payment', grantedAt: admin.firestore.FieldValue.serverTimestamp(), paymentId } },
           { merge: true }
         );
-        if (decision === 'Approved' && !isSandbox) {
-          tx.set(
-            db.collection('users').doc(payment.userId),
-            { paymentAccess: { lifetime: true, source: 'payment', grantedAt: admin.firestore.FieldValue.serverTimestamp(), paymentId } },
-            { merge: true }
-          );
-        }
-      });
-      return { success: true, status: decision };
+      }
+    });
+    return { success: true, status: decision };
+  } catch (transactionError: any) {
+    if (transactionError instanceof ApiError) throw transactionError;
+    
+    // ✅ CRITICAL FIX: In production, Firestore failure is fatal. Never fallback to local store.
+    console.error('Firestore reviewPayment transaction failed:', transactionError?.message || transactionError);
+    if (isProduction) {
+      throw err('unavailable', 'Payment review failed. Please check your internet and try again.', 503);
     }
-  } catch (err: any) {
-    if (err instanceof ApiError) throw err;
-    console.warn('Firestore reviewPayment failed, saving to local store:', err?.message || err);
-  }
+    
+    // ⚠️ Development fallback only
+    console.warn('Using local store fallback for payment review (development mode only)');
+    const localPayments = getLocalPayments();
+    const paymentIndex = localPayments.findIndex((p: any) => p.paymentId === paymentId);
+    if (paymentIndex >= 0) {
+      const payment = localPayments[paymentIndex];
+      payment.status = decision;
+      payment.reviewedAt = new Date().toISOString();
+      payment.reviewedBy = uid;
+      payment.rejectionReason = decision === 'Rejected' ? reason : null;
+      saveLocalPayments(localPayments);
 
-  // Local store fallback
-  const localPayments = getLocalPayments();
-  const paymentIndex = localPayments.findIndex((p: any) => p.paymentId === paymentId);
-  if (paymentIndex >= 0) {
-    const payment = localPayments[paymentIndex];
-    payment.status = decision;
-    payment.reviewedAt = new Date().toISOString();
-    payment.reviewedBy = uid;
-    payment.rejectionReason = decision === 'Rejected' ? reason : null;
-    saveLocalPayments(localPayments);
-
-    const accounts = getLocalAccounts();
-    const userAccount = accounts[payment.userId] || {};
-    userAccount.pendingPaymentId = null;
-    userAccount.lastPaymentId = paymentId;
-    userAccount.paymentStatus = decision;
-    if (decision === 'Approved') {
-      userAccount.paymentAccess = { lifetime: true, source: 'payment', grantedAt: new Date().toISOString(), paymentId };
+      const accounts = getLocalAccounts();
+      const userAccount = accounts[payment.userId] || {};
+      userAccount.pendingPaymentId = null;
+      userAccount.lastPaymentId = paymentId;
+      userAccount.paymentStatus = decision;
+      if (decision === 'Approved') {
+        userAccount.paymentAccess = { lifetime: true, source: 'payment', grantedAt: new Date().toISOString(), paymentId };
+      }
+      accounts[payment.userId] = userAccount;
+      saveLocalAccounts(accounts);
     }
-    accounts[payment.userId] = userAccount;
-    saveLocalAccounts(accounts);
-  }
 
-  return { success: true, status: decision };
+    return { success: true, status: decision };
+  }
 }
 
 export async function savePaymentSettings(
@@ -603,6 +697,8 @@ export async function savePaymentSettings(
   profile: FirebaseFirestore.DocumentData,
   data: any
 ) {
+  const isProduction = process.env.NODE_ENV === 'production';
+  
   requireAdminProfile(profile, false, true);
   const priceEtb = Number(data?.priceEtb);
   if (!Number.isFinite(priceEtb) || priceEtb < 0 || priceEtb > 10000000) {
@@ -615,7 +711,12 @@ export async function savePaymentSettings(
       const existingSnap = await db.doc(SETTINGS_PATH).get();
       if (existingSnap.exists) existing = existingSnap.data() || existing;
     }
-  } catch {}
+  } catch (firestoreError: any) {
+    console.error('Could not read existing settings from Firestore:', firestoreError?.message || firestoreError);
+    if (isProduction) {
+      throw err('unavailable', 'Payment system is temporarily unavailable. Please try again later.', 503);
+    }
+  }
 
   const methods = Array.isArray(data?.paymentMethods)
     ? data.paymentMethods
@@ -654,22 +755,31 @@ export async function savePaymentSettings(
     updatedBy: uid,
   };
 
-  try {
-    if (db) {
-      await db.doc(SETTINGS_PATH).set(
-        {
-          ...settings,
-          updatedAt: admin?.firestore?.FieldValue ? admin.firestore.FieldValue.serverTimestamp() : new Date().toISOString(),
-        },
-        { merge: true }
-      );
-    }
-  } catch (err: any) {
-    console.warn('Firestore set doc failed, updating local store:', err?.message || err);
+  // ✅ CRITICAL FIX: In production, Firestore write MUST succeed. No silent fallback.
+  if (!db) {
+    throw err('unavailable', 'Payment system is temporarily unavailable. Please try again later.', 503);
   }
 
-  saveLocalPaymentSettings(settings);
-  return { success: true };
+  try {
+    await db.doc(SETTINGS_PATH).set(
+      {
+        ...settings,
+        updatedAt: admin?.firestore?.FieldValue ? admin.firestore.FieldValue.serverTimestamp() : new Date().toISOString(),
+      },
+      { merge: true }
+    );
+    return { success: true };
+  } catch (firestoreWriteError: any) {
+    console.error('Firestore settings update failed:', firestoreWriteError?.message || firestoreWriteError);
+    if (isProduction) {
+      throw err('unavailable', 'Payment settings update failed. Please check your internet and try again.', 503);
+    }
+    
+    // ⚠️ Development fallback only
+    console.warn('Using local store fallback for settings (development mode only)');
+    saveLocalPaymentSettings(settings);
+    return { success: true };
+  }
 }
 
 export async function grantLifetimePaymentAccess(
@@ -679,42 +789,55 @@ export async function grantLifetimePaymentAccess(
   profile: FirebaseFirestore.DocumentData,
   data: any
 ) {
+  const isProduction = process.env.NODE_ENV === 'production';
+  
   requireAdminProfile(profile, false, true);
   const targetUid = cleanString(data?.userId, 128);
   const reason = cleanString(data?.reason, 300);
   if (!targetUid) throw err('invalid-argument', 'Select a user.');
+  
   const access = { lifetime: true, source: 'admin_grant', grantedAt: new Date().toISOString(), grantedBy: uid, reason };
 
-  try {
-    if (db) {
-      await db.runTransaction(async (tx) => {
-        const userRef = db.collection('users').doc(targetUid);
-        const accountRef = db.collection('paymentAccounts').doc(targetUid);
-        const userSnap = await tx.get(userRef);
-        if (!userSnap.exists) throw err('not-found', 'User not found.', 404);
-        const user = userSnap.data() || {};
-        if (user.paymentAccess?.lifetime === true) return;
-        tx.set(userRef, { paymentAccess: access }, { merge: true });
-        tx.set(
-          accountRef,
-          { paymentAccess: access, paymentStatus: 'Approved', updatedAt: admin.firestore.FieldValue.serverTimestamp() },
-          { merge: true }
-        );
-      });
-      return { success: true };
-    }
-  } catch (err: any) {
-    if (err instanceof ApiError) throw err;
-    console.warn('Firestore grantLifetimePaymentAccess failed, updating local store:', err?.message || err);
+  // ✅ CRITICAL FIX: In production, Firestore transaction MUST succeed. No fallback to local storage.
+  if (!db) {
+    throw err('unavailable', 'Payment system is temporarily unavailable. Please try again later.', 503);
   }
 
-  const accounts = getLocalAccounts();
-  accounts[targetUid] = {
-    ...(accounts[targetUid] || {}),
-    paymentAccess: access,
-    paymentStatus: 'Approved',
-    updatedAt: new Date().toISOString(),
-  };
-  saveLocalAccounts(accounts);
-  return { success: true };
+  try {
+    await db.runTransaction(async (tx) => {
+      const userRef = db.collection('users').doc(targetUid);
+      const accountRef = db.collection('paymentAccounts').doc(targetUid);
+      const userSnap = await tx.get(userRef);
+      if (!userSnap.exists) throw err('not-found', 'User not found.', 404);
+      const user = userSnap.data() || {};
+      if (user.paymentAccess?.lifetime === true) return;
+      tx.set(userRef, { paymentAccess: access }, { merge: true });
+      tx.set(
+        accountRef,
+        { paymentAccess: access, paymentStatus: 'Approved', updatedAt: admin.firestore.FieldValue.serverTimestamp() },
+        { merge: true }
+      );
+    });
+    return { success: true };
+  } catch (transactionError: any) {
+    if (transactionError instanceof ApiError) throw transactionError;
+    
+    // ✅ CRITICAL FIX: In production, Firestore failure is fatal. Never fallback to local store.
+    console.error('Firestore grantLifetimePaymentAccess transaction failed:', transactionError?.message || transactionError);
+    if (isProduction) {
+      throw err('unavailable', 'Access grant failed. Please check your internet and try again.', 503);
+    }
+    
+    // ⚠️ Development fallback only
+    console.warn('Using local store fallback for access grant (development mode only)');
+    const accounts = getLocalAccounts();
+    accounts[targetUid] = {
+      ...(accounts[targetUid] || {}),
+      paymentAccess: access,
+      paymentStatus: 'Approved',
+      updatedAt: new Date().toISOString(),
+    };
+    saveLocalAccounts(accounts);
+    return { success: true };
+  }
 }

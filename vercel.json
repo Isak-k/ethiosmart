@@ -3,6 +3,10 @@
     {
       "source": "/api/:catchall*",
       "destination": "/api/dispatcher?path=:catchall*"
+    },
+    {
+      "source": "/(.*)",
+      "destination": "/index.html"
     }
   ]
 }

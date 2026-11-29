@@ -79,24 +79,61 @@ service cloud.firestore {
     }
 
     // --- Users Collection ---
+    // Privileged fields that only the Admin SDK / server-side operations may set.
+    // Students may NEVER write these; admins may read/write them under the
+    // constraints below.
+    //
+    // Student-writable allowlist (create and update):
+    //   uid, email, displayName, fullName, full_name, photoURL, phoneNumber,
+    //   phone, departmentId, role (must equal 'student'), createdAt, updatedAt
+    //
+    // This allowlist prevents any hidden-field privilege escalation, including
+    // the isSuperAdmin field that was not previously protected by the denylist.
+    function studentAllowedFields() {
+      return ['uid', 'email', 'displayName', 'fullName', 'full_name',
+              'photoURL', 'phoneNumber', 'phone', 'departmentId',
+              'role', 'createdAt', 'updatedAt'];
+    }
+
     match /users/{userId} {
       allow read: if isUser(userId) || isAdmin();
+
+      // Students may create only their own profile, with:
+      //   - role == 'student' (enforced explicitly)
+      //   - only the declared allowed fields (allowlist — no surprise fields)
+      //   - none of the privileged escalation fields
       allow create: if isAdmin() || (
         isUser(userId) &&
         request.resource.data.role == 'student' &&
-        !request.resource.data.keys().hasAny(['permissions', 'sectionPermissions', 'disabled', 'paymentAccess'])
+        request.resource.data.keys().hasOnly(studentAllowedFields()) &&
+        !request.resource.data.keys().hasAny(['permissions', 'sectionPermissions',
+                                               'disabled', 'paymentAccess', 'isSuperAdmin'])
       );
-      allow update: if (isAdmin() &&
+
+      // Update: two branches.
+      //   Branch 1 — admin: may change most fields; must not revoke lifetime access.
+      //   Branch 2 — student (self): strict field freeze on all privilege fields,
+      //              including isSuperAdmin; and an allowlist so no new fields
+      //              outside studentAllowedFields() can be introduced.
+      allow update: if (
+        isAdmin() &&
         request.resource.data.get('paymentAccess', null) == resource.data.get('paymentAccess', null) &&
-        (!hasLifetimeAccess(resource.data) || hasLifetimeAccess(request.resource.data))) || (
+        (!hasLifetimeAccess(resource.data) || hasLifetimeAccess(request.resource.data))
+      ) || (
         isUser(userId) &&
+        // The post-write document must only contain fields from the allowlist.
+        request.resource.data.keys().hasOnly(studentAllowedFields()) &&
+        // Privileged fields must be byte-for-byte identical before and after.
         request.resource.data.get('paymentAccess', null) == resource.data.get('paymentAccess', null) &&
         hasLifetimeAccess(request.resource.data) == hasLifetimeAccess(resource.data) &&
         request.resource.data.role == resource.data.role &&
         request.resource.data.get('permissions', null) == resource.data.get('permissions', null) &&
         request.resource.data.get('sectionPermissions', null) == resource.data.get('sectionPermissions', null) &&
-        request.resource.data.get('disabled', null) == resource.data.get('disabled', null)
+        request.resource.data.get('disabled', null) == resource.data.get('disabled', null) &&
+        // isSuperAdmin must not be added, removed, or changed.
+        request.resource.data.get('isSuperAdmin', null) == resource.data.get('isSuperAdmin', null)
       );
+
       allow delete: if isAdmin();
     }
 

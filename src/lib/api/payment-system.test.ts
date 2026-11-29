@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
-import { calculatePaymentDiscount, getPaymentStorageCollections } from '../../../api/_lib/payment-discounts';
-import { defaultSettings, ApiError, cleanString, verifyCloudinaryReceipt } from '../../../api/_lib/payment-shared';
-import { createHandler } from '../../../api/_lib/http';
+import { calculatePaymentDiscount, getPaymentStorageCollections } from '../../server/api-routes/_lib/payment-discounts';
+import { defaultSettings, ApiError, cleanString, verifyCloudinaryReceipt } from '../../server/api-routes/_lib/payment-shared';
+import { createHandler } from '../../server/api-routes/_lib/http';
 
 describe('Payment Discounts Core Logic', () => {
   it('correctly returns sandbox and production collection names', () => {

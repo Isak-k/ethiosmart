@@ -1,6 +1,8 @@
 import https from 'https';
 import http from 'http';
 import { URL } from 'url';
+import { getAuth, getDb } from '../_lib/firebase-admin.js';
+import { MAIN_ADMIN_EMAIL } from '../_lib/payment-shared.js';
 
 function fetchWithRedirects(
   targetUrl: string,
@@ -150,7 +152,9 @@ async function downloadPrivateStorageBuffer(url: string): Promise<{ buffer: Buff
   };
 }
 
-async function downloadGoogleDriveBuffer(fileId: string): Promise<{ buffer: Buffer; contentType: string; fileName: string }> {
+// Exported for testing: allows tests to mock this function without intercepting
+// Node's built-in https module.
+export async function downloadGoogleDriveBuffer(fileId: string): Promise<{ buffer: Buffer; contentType: string; fileName: string }> {
   const downloadOptions = { timeoutMs: 20000, maxBytes: 25 * 1024 * 1024 };
   const docsExportUrl = `https://docs.google.com/document/d/${encodeURIComponent(fileId)}/export?format=pdf`;
   try {
@@ -189,6 +193,91 @@ async function downloadGoogleDriveBuffer(fileId: string): Promise<{ buffer: Buff
   return { buffer: result.body, contentType: 'application/pdf', fileName: `${fileId}.pdf` };
 }
 
+/**
+ * Verify that the supplied Bearer token belongs to an administrator.
+ *
+ * Steps (all server-side, nothing trusted from the client):
+ *   1. Verify the Firebase ID token cryptographically via Admin Auth.
+ *   2. Fetch the user's profile from Firestore (`users/{uid}`).
+ *   3. Accept only `role === 'admin'`, `role === 'superadmin'`, or the
+ *      hard-coded main-admin email.
+ *
+ * Fail-closed:
+ *   - Bad / missing token   → throws with statusCode 401
+ *   - Firestore unavailable → throws with statusCode 503
+ *   - Profile missing       → throws with statusCode 403
+ *   - Non-admin role        → throws with statusCode 403
+ */
+export async function verifyAdminToken(bearerToken: string): Promise<void> {
+  // ── Step 1: Cryptographic token verification ──────────────────────────────
+  let decoded: any;
+  try {
+    decoded = await getAuth().verifyIdToken(bearerToken, false);
+  } catch (authErr: any) {
+    throw Object.assign(
+      new Error('Invalid or expired authentication token.'),
+      { statusCode: 401 }
+    );
+  }
+
+  const uid: string = decoded.uid || decoded.sub || decoded.user_id || '';
+  if (!uid) {
+    throw Object.assign(new Error('Invalid token: no uid.'), { statusCode: 401 });
+  }
+
+  // ── Step 2: Fetch the user's Firestore profile ────────────────────────────
+  // Never trust the role embedded in the JWT — that field is client-writable.
+  let db: any;
+  try {
+    db = getDb();
+  } catch (dbInitErr: any) {
+    console.error('Admin preview: could not initialise Firestore:', dbInitErr?.message || dbInitErr);
+    throw Object.assign(
+      new Error('Authorization service is temporarily unavailable.'),
+      { statusCode: 503 }
+    );
+  }
+
+  if (!db) {
+    // No service account configured — cannot perform server-side role verification.
+    throw Object.assign(
+      new Error('Authorization service is not configured.'),
+      { statusCode: 503 }
+    );
+  }
+
+  let profileSnap: any;
+  try {
+    profileSnap = await db.collection('users').doc(uid).get();
+  } catch (firestoreErr: any) {
+    console.error('Admin preview: Firestore profile read failed:', firestoreErr?.message || firestoreErr);
+    throw Object.assign(
+      new Error('Authorization service is temporarily unavailable.'),
+      { statusCode: 503 }
+    );
+  }
+
+  if (!profileSnap || !profileSnap.exists) {
+    throw Object.assign(
+      new Error('Administrator profile not found.'),
+      { statusCode: 403 }
+    );
+  }
+
+  // ── Step 3: Role check ────────────────────────────────────────────────────
+  const profile = profileSnap.data() || {};
+  const isMainAdmin = String(profile.email || '').toLowerCase() === MAIN_ADMIN_EMAIL.toLowerCase();
+  const isSuperAdmin = profile.role === 'superadmin' || profile.isSuperAdmin === true;
+  const isAdmin = profile.role === 'admin' || profile.role === 'superadmin';
+
+  if (!isAdmin && !isMainAdmin && !isSuperAdmin) {
+    throw Object.assign(
+      new Error('Administrator access is required to preview files.'),
+      { statusCode: 403 }
+    );
+  }
+}
+
 export default async function handler(req: any, res: any) {
   res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
@@ -207,14 +296,15 @@ export default async function handler(req: any, res: any) {
 
   try {
     const parsedUrl = new URL(req.url || '', `https://${req.headers?.host || 'localhost'}`);
+    const fileId = String(req.query?.fileId || parsedUrl.searchParams.get('fileId') || '').trim();
     const bookId = String(req.query?.bookId || parsedUrl.searchParams.get('bookId') || '').trim();
     const authorization = String(req.headers?.authorization || '');
     const tokenMatch = authorization.match(/^Bearer\s+(.+)$/i);
 
-    if (!bookId || bookId.length > 150) {
+    if ((!fileId && !bookId) || (fileId && bookId)) {
       res.statusCode = 400;
       res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ error: 'A valid bookId is required.' }));
+      res.end(JSON.stringify({ error: 'Provide either fileId or bookId, not both.' }));
       return;
     }
     if (!tokenMatch) {
@@ -224,17 +314,55 @@ export default async function handler(req: any, res: any) {
       return;
     }
 
-    const authorizedFile = await resolveAuthorizedBookFile(bookId, tokenMatch[1]);
-    const downloaded = authorizedFile.privateUrl
-      ? await downloadPrivateStorageBuffer(authorizedFile.privateUrl)
-      : await downloadGoogleDriveBuffer(authorizedFile.fileId!);
-    res.statusCode = 200;
-    res.setHeader('Content-Type', downloaded.contentType);
-    res.setHeader('Content-Length', downloaded.buffer.length);
-    res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(downloaded.fileName)}"`);
-    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.end(downloaded.buffer);
+    // Path 1: bookId + entitlement check (delegates to Firebase Callable Function).
+    if (bookId) {
+      if (bookId.length > 150) {
+        res.statusCode = 400;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ error: 'A valid bookId is required.' }));
+        return;
+      }
+
+      const authorizedFile = await resolveAuthorizedBookFile(bookId, tokenMatch[1]);
+      const downloaded = authorizedFile.privateUrl
+        ? await downloadPrivateStorageBuffer(authorizedFile.privateUrl)
+        : await downloadGoogleDriveBuffer(authorizedFile.fileId!);
+      res.statusCode = 200;
+      res.setHeader('Content-Type', downloaded.contentType);
+      res.setHeader('Content-Length', downloaded.buffer.length);
+      res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(downloaded.fileName)}"`);
+      res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.end(downloaded.buffer);
+      return;
+    }
+
+    // Path 2: fileId — administrator preview only.
+    // Requires a cryptographically-verified Firebase ID token that belongs to a
+    // user whose Firestore profile carries role 'admin' or 'superadmin'.
+    // The check is entirely server-side; no role in the request is trusted.
+    if (fileId) {
+      if (fileId.length > 150 || !/^[A-Za-z0-9_-]{10,200}$/.test(fileId)) {
+        res.statusCode = 400;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ error: 'Invalid fileId format.' }));
+        return;
+      }
+
+      // Verify the token and confirm the caller is an administrator.
+      // verifyAdminToken throws with an attached statusCode on any failure.
+      await verifyAdminToken(tokenMatch[1]);
+
+      const downloaded = await downloadGoogleDriveBuffer(fileId);
+      res.statusCode = 200;
+      res.setHeader('Content-Type', downloaded.contentType);
+      res.setHeader('Content-Length', downloaded.buffer.length);
+      res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(downloaded.fileName)}"`);
+      res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.end(downloaded.buffer);
+      return;
+    }
   } catch (error: any) {
     const statusCode = Number(error?.statusCode) || 502;
     console.error('Secure document proxy error:', error?.message || error);

@@ -10,12 +10,54 @@ on:
 
 jobs:
   rules:
-    name: Compile Firestore and Storage rules in emulators
+    name: Firestore security rules — compile and 32 unit tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-      - name: Validate Firebase security rules
-        run: npx --yes firebase-tools@14 emulators:exec --project demo-ethiosmart --only firestore,storage "echo Firebase security rules compiled successfully"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Set up Java (required by Firestore emulator)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      # Start the Firestore emulator in the background.
+      # A shell trap ensures it is killed whether the tests pass or fail,
+      # preserving the original test exit code.
+      - name: Start Firestore emulator
+        run: |
+          npx --yes firebase-tools@14 emulators:start \
+            --only firestore \
+            --project demo-ethiosmart &
+          echo $! > /tmp/emulator.pid
+
+      # TCP readiness check: probe 127.0.0.1:8091 with nc (netcat).
+      # nc exits 0 as soon as the port is open.  Retry every 2 s for up to
+      # 60 s (30 attempts).  Fail the workflow if the emulator never starts.
+      - name: Wait for Firestore emulator to be ready
+        run: |
+          echo "Waiting for Firestore emulator on 127.0.0.1:8091…"
+          for i in $(seq 1 30); do
+            if nc -z 127.0.0.1 8091 2>/dev/null; then
+              echo "Emulator is ready (attempt $i)."
+              exit 0
+            fi
+            echo "  attempt $i/30 — not yet ready, waiting 2 s…"
+            sleep 2
+          done
+          echo "ERROR: Firestore emulator did not become ready within 60 s." >&2
+          exit 1
+
+      # Run the 32 rules unit tests.  The trap kills the emulator after the
+      # tests finish regardless of success or failure.
+      - name: Run Firestore security rules tests (32 cases)
+        run: |
+          trap 'kill "$(cat /tmp/emulator.pid)" 2>/dev/null || true' EXIT
+          npm run test:rules

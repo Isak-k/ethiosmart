@@ -78,7 +78,7 @@ const routeRegistry: Record<string, (req: any, res: any) => any> = {
   'drive/validate': validateHandler,
 
   // Payments (11 endpoints including local dev)
-  'payments/createreceiptuploadignature': createReceiptUploadSignatureHandler,
+  'payments/createreceiptuploadsignature': createReceiptUploadSignatureHandler,
   'payments/getmypayment': getMyPaymentHandler,
   'payments/getpaymentadmindata': getPaymentAdminDataHandler,
   'payments/getpaymentsettings': getPaymentSettingsHandler,
@@ -167,14 +167,14 @@ export default async function dispatcher(
 
     if (!handler) {
       console.warn('[Dispatcher] Route not found', {
-        url,
+        url: rawUrl,
         normalized,
         availableRoutes: Object.keys(routeRegistry).slice(0, 5),
       });
       res.status(404).json({
         error: 'API endpoint not found',
         code: 'not-found',
-        path: url,
+        path: rawUrl,
         normalized,
       });
       return;
