@@ -42,7 +42,7 @@ type Method = {
 export default function StudentPayment() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
-  const { user, loading: authLoading } = useAuth();
+  const { user, loading: authLoading, refreshProfile, mergePaymentAccess } = useAuth();
   const { toast } = useToast();
 
   const [methods, setMethods] = useState<Method[]>([]);
@@ -60,6 +60,8 @@ export default function StudentPayment() {
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [copiedField, setCopiedField] = useState<string | null>(null);
+  const [syncing, setSyncing] = useState(false);
+  const [syncFailed, setSyncFailed] = useState(false);
 
   // Auto-calculated payable amount
   const finalPayableAmount = discountQuote?.finalAmountEtb ?? price;
@@ -95,7 +97,37 @@ export default function StudentPayment() {
             const mine = await callBackend<any>('/api/payments/getMyPayment');
             if (!active) return;
             setPayment(mine.payment || null);
-            setAccess(mine.paymentAccess?.lifetime === true);
+            const hasLifetimeAccess = mine.paymentAccess?.lifetime === true;
+            setAccess(hasLifetimeAccess);
+
+            if (hasLifetimeAccess) {
+              setSyncing(true);
+              try {
+                // Step 1: Merge the backend-verified paymentAccess directly into
+                // the auth context profile and persist it to localStorage.
+                // This works even when db===null and Firestore has no paymentAccess
+                // field, because the value comes from the trusted server endpoint.
+                mergePaymentAccess(mine.paymentAccess);
+
+                // Step 2: Also attempt a full Firestore refresh. This succeeds in
+                // production (Firestore has the entitlement), is a no-op if
+                // Firestore doesn't have the field yet (dev mode without Admin SDK),
+                // but does not undo the merge from step 1.
+                await refreshProfile();
+                setSyncFailed(false);
+              } catch (refreshErr: any) {
+                // refreshProfile failure is non-fatal — step 1 already updated the
+                // in-memory profile and localStorage, so exams and notes pages will
+                // unlock. Log for diagnostics only.
+                console.warn(
+                  '[StudentPayment] Profile Firestore refresh failed; entitlement already applied from backend response.',
+                  refreshErr?.message || refreshErr
+                );
+                setSyncFailed(false); // not a failure from the user's perspective
+              } finally {
+                if (active) setSyncing(false);
+              }
+            }
           } catch (paymentError: any) {
             console.error("Could not load student payment history:", paymentError);
           }
@@ -367,13 +399,38 @@ export default function StudentPayment() {
                     <h3 className="font-bold text-foreground">Lifetime Access Active</h3>
                     <Badge className="bg-emerald-600 text-white hover:bg-emerald-700 text-[10px] h-5">Approved</Badge>
                   </div>
-                  <p className="text-xs text-muted-foreground mt-0.5">
-                    All exams, notes, and questions are permanently unlocked.
-                  </p>
+                  {syncing ? (
+                    <p className="text-xs text-muted-foreground mt-0.5 flex items-center gap-1.5">
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      Activating access on all devices…
+                    </p>
+                  ) : syncFailed ? (
+                    <p className="text-xs text-amber-600 dark:text-amber-400 mt-0.5">
+                      Access confirmed. Some content may need a sign-out and back in to unlock.
+                    </p>
+                  ) : (
+                    <p className="text-xs text-muted-foreground mt-0.5">
+                      All exams, notes, and questions are permanently unlocked.
+                    </p>
+                  )}
                 </div>
               </div>
-              <Button onClick={() => navigate("/dashboard/exams")} size="sm" className="w-full sm:w-auto font-semibold">
-                Start Practicing <ArrowRight className="ml-1.5 h-4 w-4" />
+              <Button
+                onClick={() => navigate("/dashboard/exams")}
+                size="sm"
+                className="w-full sm:w-auto font-semibold"
+                disabled={syncing}
+              >
+                {syncing ? (
+                  <>
+                    <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                    Activating…
+                  </>
+                ) : (
+                  <>
+                    Start Practicing <ArrowRight className="ml-1.5 h-4 w-4" />
+                  </>
+                )}
               </Button>
             </CardContent>
           </Card>

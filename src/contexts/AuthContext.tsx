@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useEffect, useState, useCallback, useMemo, useRef } from "react";
 import { User, onAuthStateChanged, signInAnonymously, signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut } from "firebase/auth";
-import { auth, isFirebaseConfigured } from "@/integrations/firebase/client";
+import { doc, getDoc } from "firebase/firestore";
+import { auth, db as clientDb, isFirebaseConfigured } from "@/integrations/firebase/client";
 import { getUserRole, getUserProfile, AppRole } from "@/lib/auth";
 import { UserPermissions } from "@/types/permissions";
 import { 
@@ -57,6 +58,13 @@ interface AuthContextType {
   isOfflineMode: boolean;
   offlineModeInfo: ReturnType<typeof getOfflineModeInfo>;
   refreshProfile: () => Promise<void>;
+  /**
+   * Merge a backend-verified paymentAccess object into the current profile.
+   * Only call this with data returned directly from a trusted server endpoint
+   * (e.g. getMyPayment). Never call it with client-constructed values.
+   * Also persists the updated profile to the session cache so it survives refresh.
+   */
+  mergePaymentAccess: (paymentAccess: Profile['paymentAccess']) => void;
   // Guest & Student Access Mode extensions
   isGuest: boolean;
   requireStudentLogin: boolean;
@@ -74,6 +82,7 @@ const AuthContext = createContext<AuthContextType>({
   role: null,
   loading: true,
   refreshProfile: async () => {},
+  mergePaymentAccess: () => {},
   isGuest: false,
   requireStudentLogin: true,
   updateGuestProfile: () => {},
@@ -167,15 +176,111 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       applyGuestProfile(getStoredGuestProfile());
       return;
     }
-    
+
+    // Fetch the base profile (non-paymentAccess fields) and role in parallel.
     const [userProfile, userRole] = await Promise.all([
       getUserProfile(user.uid),
       getUserRole(user.uid),
     ]);
-    
-    setProfile(userProfile);
+
+    if (!userProfile) {
+      setProfile(null);
+      setRole(userRole);
+      return;
+    }
+
+    // ── Determine the authoritative paymentAccess value ───────────────────────
+    //
+    // We distinguish four cases by doing a targeted Firestore read using the
+    // client SDK. This avoids modifying getUserProfile() and keeps the logic
+    // isolated to refreshProfile().
+    //
+    //  Case A — Firestore read succeeded and lifetime: true is present.
+    //            Use Firestore value unconditionally. (Production approval path.)
+    //
+    //  Case B — Firestore read succeeded but paymentAccess is absent/null.
+    //            Firestore is the authority and has explicitly no entitlement.
+    //            Subdivide:
+    //              B1: db===null (no Admin SDK, local dev without credentials) —
+    //                  preserve existing in-memory entitlement (dev fallback).
+    //              B2: Firestore is reachable and confirmed no paymentAccess —
+    //                  treat as revoked; do not carry forward stale entitlement.
+    //
+    //  Case C — Firestore read threw (network error, permissions, etc.) —
+    //            Do not revoke on a failed read; preserve existing entitlement.
+    //            (Fail open for client, since backend enforces independently.)
+    //
+    // This prevents a mid-session revocation from being silently preserved
+    // while also not incorrectly revoking access due to a transient error.
+
+    let authorizedPaymentAccess: Profile['paymentAccess'] | undefined = undefined; // "unresolved"
+    const isDevWithoutAdminSdk = !clientDb;
+
+    try {
+      if (clientDb) {
+        const snap = await getDoc(doc(clientDb, 'users', user.uid));
+        if (snap.exists()) {
+          const data = snap.data();
+          if (data?.paymentAccess?.lifetime === true) {
+            // Case A: Firestore has lifetime access — authoritative.
+            authorizedPaymentAccess = data.paymentAccess;
+          } else {
+            // Case B2: Firestore reachable, no (or null) paymentAccess — revoke.
+            authorizedPaymentAccess = null;
+          }
+        } else {
+          // Doc doesn't exist in Firestore — treat same as B2.
+          authorizedPaymentAccess = null;
+        }
+      }
+      // If clientDb is null (Case B1): authorizedPaymentAccess stays undefined.
+    } catch {
+      // Case C: Firestore read failed — leave authorizedPaymentAccess undefined
+      // (we will preserve whatever was in the previous in-memory profile).
+    }
+
+    setProfile((prev) => {
+      let paymentAccess: Profile['paymentAccess'];
+
+      if (authorizedPaymentAccess !== undefined) {
+        // Cases A and B2: use the authoritative Firestore value.
+        paymentAccess = authorizedPaymentAccess;
+      } else if (isDevWithoutAdminSdk) {
+        // Case B1 (dev, no client db): preserve existing in-memory entitlement
+        // set by mergePaymentAccess from getMyPayment backend response.
+        paymentAccess = prev?.paymentAccess ?? null;
+      } else {
+        // Case C (read error): preserve for resilience, backend enforces anyway.
+        paymentAccess = prev?.paymentAccess ?? null;
+      }
+
+      const merged = { ...userProfile, paymentAccess };
+      // Persist the authoritative profile to localStorage.
+      saveSession(user, merged as any, userRole || '');
+      return merged;
+    });
     setRole(userRole);
   }, [user, isGuest, applyGuestProfile]);
+
+  /**
+   * Merge a backend-verified paymentAccess object into the current in-memory
+   * profile and persist it to the session cache.
+   *
+   * Security contract: only call this with the value returned directly from the
+   * getMyPayment server endpoint. Never construct the argument client-side.
+   * The server endpoint reads from the admin-controlled local store or Firestore;
+   * a student cannot manipulate either source to forge lifetime: true.
+   */
+  const mergePaymentAccess = useCallback((paymentAccess: Profile['paymentAccess']) => {
+    if (!user) return;
+    setProfile((prev) => {
+      if (!prev) return prev;
+      const updated = { ...prev, paymentAccess };
+      // Persist so the entitlement survives a page refresh.
+      saveSession(user, updated as any, role || '');
+      return updated;
+    });
+  }, [user, role]);
 
   useEffect(() => {
     // Initialize offline state on app start
@@ -432,6 +537,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     isOfflineMode, 
     offlineModeInfo, 
     refreshProfile,
+    mergePaymentAccess,
     isGuest,
     requireStudentLogin,
     updateGuestProfile,
@@ -445,6 +551,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     isOfflineMode, 
     offlineModeInfo, 
     refreshProfile,
+    mergePaymentAccess,
     isGuest,
     requireStudentLogin,
     updateGuestProfile,

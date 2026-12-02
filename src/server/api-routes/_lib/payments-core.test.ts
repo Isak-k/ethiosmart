@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import type { admin as AdminNS } from './firebase-admin.js';
 import {
   getPaymentSettings,
@@ -459,5 +459,611 @@ describe('Payment Core Error Handling (catch variable shadow fix)', () => {
       expect(result.success).toBe(true);
       expect(result.status).toBe('Approved');
     });
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Entitlement propagation tests — Problem A regression suite
+//
+// These tests prove the core bug fix: when reviewPayment falls back to the
+// local store in dev mode, an Approved decision MUST also write paymentAccess
+// to Firestore (users/{uid} and paymentAccounts/{uid}) so that the
+// content-access-core API and the client auth context — which both read from
+// Firestore directly — can see the entitlement.
+// ─────────────────────────────────────────────────────────────────────────────
+describe('reviewPayment — entitlement propagation (dev fallback)', () => {
+  const adminProfile = {
+    email: 'admin@test.com',
+    role: 'admin',
+    permissions: { managePayments: true },
+    fullName: 'Admin User',
+  };
+
+  const mockAdmin = {
+    firestore: {
+      FieldValue: {
+        serverTimestamp: () => new Date(),
+        delete: () => ({}),
+      },
+    },
+  } as any;
+
+  const PAYMENT_ID = 'pay-entitlement-test-01';
+  const STUDENT_UID = 'student-entitlement-uid';
+
+  // A seeded pending payment record matching what the local store returns.
+  const seededPayment = {
+    paymentId: PAYMENT_ID,
+    userId: STUDENT_UID,
+    status: 'Pending',
+    methodId: 'method-1',
+    amountPaidEtb: 100,
+  };
+
+  beforeEach(async () => {
+    process.env.NODE_ENV = 'development';
+    vi.clearAllMocks();
+
+    // Seed the local payments store so findIndex succeeds inside the dev fallback.
+    const localStore = await import('./local-store.js');
+    vi.spyOn(localStore, 'getLocalPayments').mockReturnValue([{ ...seededPayment }]);
+    vi.spyOn(localStore, 'saveLocalPayments').mockImplementation(() => {});
+    vi.spyOn(localStore, 'getLocalAccounts').mockReturnValue({});
+    vi.spyOn(localStore, 'saveLocalAccounts').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    process.env.NODE_ENV = 'test';
+    vi.restoreAllMocks();
+  });
+
+  it('writes paymentAccess to Firestore users/{uid} when Approved via dev fallback', async () => {
+    // The transaction fails → dev fallback executes.
+    // db IS available → the fix must call db.collection('users').doc(uid).set(...)
+    const userSetMock = vi.fn().mockResolvedValue(undefined);
+    const accountSetMock = vi.fn().mockResolvedValue(undefined);
+
+    const collectionMock = vi.fn().mockImplementation((name: string) => ({
+      doc: vi.fn().mockImplementation(() => ({
+        get: vi.fn().mockResolvedValue({
+          exists: true,
+          data: () => ({ ...seededPayment }),
+        }),
+        set: name === 'users' ? userSetMock : accountSetMock,
+      })),
+    }));
+
+    const devDb = {
+      collection: collectionMock,
+      runTransaction: vi.fn().mockRejectedValue(new Error('Transaction failed')),
+    };
+
+    const result = await reviewPayment(devDb as any, mockAdmin, 'admin-uid', adminProfile, {
+      paymentId: PAYMENT_ID,
+      decision: 'Approved',
+      reason: undefined,
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.status).toBe('Approved');
+
+    // The fix: Firestore users/{uid} must have been updated with paymentAccess.
+    expect(userSetMock).toHaveBeenCalledOnce();
+    const [userPayload, userOptions] = userSetMock.mock.calls[0];
+    expect(userPayload.paymentAccess?.lifetime).toBe(true);
+    expect(userPayload.paymentAccess?.source).toBe('payment');
+    expect(userOptions?.merge).toBe(true);
+
+    // The fix: paymentAccounts/{uid} must also have been updated.
+    expect(accountSetMock).toHaveBeenCalledOnce();
+    const [accountPayload, accountOptions] = accountSetMock.mock.calls[0];
+    expect(accountPayload.paymentAccess?.lifetime).toBe(true);
+    expect(accountPayload.paymentStatus).toBe('Approved');
+    expect(accountOptions?.merge).toBe(true);
+  });
+
+  it('does NOT write paymentAccess to Firestore when decision is Rejected', async () => {
+    const userSetMock = vi.fn().mockResolvedValue(undefined);
+    const accountSetMock = vi.fn().mockResolvedValue(undefined);
+
+    const devDb = {
+      collection: vi.fn().mockImplementation((name: string) => ({
+        doc: vi.fn().mockImplementation(() => ({
+          get: vi.fn().mockResolvedValue({
+            exists: true,
+            data: () => ({ ...seededPayment }),
+          }),
+          set: name === 'users' ? userSetMock : accountSetMock,
+        })),
+      })),
+      runTransaction: vi.fn().mockRejectedValue(new Error('Transaction failed')),
+    };
+
+    const result = await reviewPayment(devDb as any, mockAdmin, 'admin-uid', adminProfile, {
+      paymentId: PAYMENT_ID,
+      decision: 'Rejected',
+      reason: 'Receipt unclear',
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.status).toBe('Rejected');
+
+    // No lifetime access must be granted for rejected payments.
+    expect(userSetMock).not.toHaveBeenCalled();
+    expect(accountSetMock).not.toHaveBeenCalled();
+  });
+
+  it('succeeds locally even when Firestore write fails during dev fallback', async () => {
+    // Firestore.set() throws — the fix must not propagate this error so the
+    // approval still succeeds in the local store (non-fatal in dev).
+    const devDb = {
+      collection: vi.fn().mockImplementation(() => ({
+        doc: vi.fn().mockImplementation(() => ({
+          get: vi.fn().mockResolvedValue({
+            exists: true,
+            data: () => ({ ...seededPayment }),
+          }),
+          set: vi.fn().mockRejectedValue(new Error('Firestore write error')),
+        })),
+      })),
+      runTransaction: vi.fn().mockRejectedValue(new Error('Transaction failed')),
+    };
+
+    // Should NOT throw — Firestore write failure is non-fatal in dev.
+    const result = await reviewPayment(devDb as any, mockAdmin, 'admin-uid', adminProfile, {
+      paymentId: PAYMENT_ID,
+      decision: 'Approved',
+      reason: undefined,
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.status).toBe('Approved');
+  });
+
+  it('succeeds locally even when db is null during dev fallback (dev mode)', async () => {
+    // With the fix, db=null in development now runs the local-store path
+    // instead of throwing 503.  The local store mock (seeded in beforeEach)
+    // has the pending payment, so the approval should succeed.
+    // NODE_ENV is 'development' (set in beforeEach of this describe block).
+    const result = await reviewPayment(null as any, mockAdmin, 'admin-uid', adminProfile, {
+      paymentId: PAYMENT_ID,
+      decision: 'Approved',
+      reason: undefined,
+    });
+    expect(result.success).toBe(true);
+    expect(result.status).toBe('Approved');
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// getMyPayment — Firestore sync regression suite (Problem A, part 2)
+//
+// When the local store holds lifetime: true but Firestore doesn't, getMyPayment
+// must write paymentAccess to Firestore so that refreshProfile() (called from
+// StudentPayment.tsx on the client) returns the updated profile and exam/notes
+// pages unlock without a sign-out/sign-in cycle.
+// ─────────────────────────────────────────────────────────────────────────────
+describe('getMyPayment — Firestore sync from local store', () => {
+  const UID = 'student-sync-uid';
+
+  // Local store: approved with lifetime access.
+  const localAccount = {
+    paymentStatus: 'Approved',
+    lastPaymentId: 'pay-sync-001',
+    paymentAccess: { lifetime: true, source: 'payment', grantedAt: '2026-01-01T00:00:00.000Z', paymentId: 'pay-sync-001' },
+  };
+
+  const localPayment = {
+    paymentId: 'pay-sync-001',
+    userId: UID,
+    status: 'Approved',
+  };
+
+  beforeEach(async () => {
+    process.env.NODE_ENV = 'development';
+    vi.clearAllMocks();
+
+    const localStore = await import('./local-store.js');
+    vi.spyOn(localStore, 'getLocalAccounts').mockReturnValue({ [UID]: { ...localAccount } });
+    vi.spyOn(localStore, 'getLocalPayments').mockReturnValue([{ ...localPayment }]);
+    vi.spyOn(localStore, 'saveLocalPayments').mockImplementation(() => {});
+    vi.spyOn(localStore, 'saveLocalAccounts').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    process.env.NODE_ENV = 'test';
+    vi.restoreAllMocks();
+  });
+
+  it('syncs paymentAccess to Firestore when local store has lifetime but Firestore does not', async () => {
+    const userSetMock = vi.fn().mockResolvedValue(undefined);
+
+    // paymentAccounts reads always reject → triggers dev fallback.
+    // users collection: first get (main block) rejects, second get (sync check) resolves with no lifetime.
+    let usersGetCallCount = 0;
+    const usersGetMock = vi.fn().mockImplementation(() => {
+      usersGetCallCount++;
+      if (usersGetCallCount === 1) return Promise.reject(new Error('users read error in main block'));
+      return Promise.resolve({ exists: false, data: () => ({}) });
+    });
+
+    const devDb = {
+      doc: vi.fn().mockReturnValue({
+        get: vi.fn().mockResolvedValue({ exists: false, data: () => ({}) }), // settings
+      }),
+      collection: vi.fn().mockImplementation((name: string) => {
+        if (name === 'paymentAccounts' || name === 'sandboxPaymentAccounts') {
+          return { doc: vi.fn().mockReturnValue({ get: vi.fn().mockRejectedValue(new Error('err')) }) };
+        }
+        if (name === 'users') {
+          return { doc: vi.fn().mockReturnValue({ get: usersGetMock, set: userSetMock }) };
+        }
+        return { doc: vi.fn().mockReturnValue({ get: vi.fn().mockRejectedValue(new Error('err')) }) };
+      }),
+    };
+
+    const result = await getMyPayment(devDb as any, UID);
+
+    expect(result.paymentAccess?.lifetime).toBe(true);
+
+    // The sync must have written to users/{uid}.
+    expect(userSetMock).toHaveBeenCalledOnce();
+    const [userPayload, userOptions] = userSetMock.mock.calls[0];
+    expect(userPayload.paymentAccess?.lifetime).toBe(true);
+    expect(userOptions?.merge).toBe(true);
+  });
+
+  it('skips Firestore sync when users/{uid} already has lifetime: true', async () => {
+    const userSetMock = vi.fn().mockResolvedValue(undefined);
+
+    const settingsGetMock = vi.fn().mockResolvedValue({ exists: false, data: () => ({}) });
+
+    const devDb = {
+      doc: vi.fn().mockReturnValue({ get: settingsGetMock }),
+      collection: vi.fn().mockImplementation((name: string) => ({
+        doc: vi.fn().mockImplementation(() => ({
+          // Main block throws → dev fallback.  Sync check finds lifetime already set.
+          get: vi.fn()
+            .mockRejectedValueOnce(new Error('Firestore read error'))
+            .mockResolvedValueOnce({ exists: true, data: () => ({ paymentAccess: { lifetime: true } }) }),
+          set: userSetMock,
+        })),
+      })),
+    };
+
+    const result = await getMyPayment(devDb as any, UID);
+
+    expect(result.paymentAccess?.lifetime).toBe(true);
+    // Firestore is already up to date — no unnecessary write.
+    expect(userSetMock).not.toHaveBeenCalled();
+  });
+
+  it('returns lifetime: true even when the Firestore sync write fails', async () => {
+    const settingsGetMock = vi.fn().mockResolvedValue({ exists: false, data: () => ({}) });
+
+    const devDb = {
+      doc: vi.fn().mockReturnValue({ get: settingsGetMock }),
+      collection: vi.fn().mockImplementation(() => ({
+        doc: vi.fn().mockImplementation(() => ({
+          get: vi.fn()
+            .mockRejectedValueOnce(new Error('Firestore read error'))
+            .mockResolvedValueOnce({ exists: false, data: () => ({}) }),
+          set: vi.fn().mockRejectedValue(new Error('Firestore write error')),
+        })),
+      })),
+    };
+
+    // Must not throw — sync failure is non-fatal.
+    const result = await getMyPayment(devDb as any, UID);
+    expect(result.paymentAccess?.lifetime).toBe(true);
+  });
+
+  it('returns lifetime: false for a student with no local account entry', async () => {
+    // Override: no account for this UID.
+    const localStore = await import('./local-store.js');
+    vi.spyOn(localStore, 'getLocalAccounts').mockReturnValue({});
+
+    const docGetMock = vi.fn()
+      .mockResolvedValueOnce({ exists: false, data: () => ({}) }); // settings doc
+
+    const devDb = {
+      doc: vi.fn().mockReturnValue({ get: docGetMock }),
+      collection: vi.fn().mockImplementation(() => ({
+        doc: vi.fn().mockReturnValue({
+          get: vi.fn().mockResolvedValue({ exists: false, data: () => ({}) }),
+        }),
+      })),
+    };
+
+    const result = await getMyPayment(devDb as any, UID);
+    expect(result.paymentAccess?.lifetime).toBe(false);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// submitPayment — !db guard regression suite (Receipt upload fix)
+//
+// The !db guard in submitPayment was unconditional: it threw 503 in both
+// production AND development when no Firebase Admin service account was
+// configured.  This made receipt submission impossible in local dev without
+// Firebase credentials.
+//
+// Fix: in production, still throw 503. In development with db=null, fall
+// through to the local-store path so the payment can be recorded.
+// ─────────────────────────────────────────────────────────────────────────────
+describe('submitPayment — db=null guard (receipt upload fix)', () => {
+  const mockAdmin = {
+    firestore: {
+      FieldValue: {
+        serverTimestamp: () => new Date(),
+        delete: () => ({}),
+      },
+    },
+  } as any;
+
+  const studentProfile = {
+    email: 'student@test.com',
+    fullName: 'Test Student',
+    role: 'student',
+  };
+
+  const UID = 'student-submit-uid';
+
+  // receiptPublicId must exactly equal RECEIPT_FOLDER + '/' + paymentId + '_' + UID
+  // (ethiosmart/payment-receipts/paytest1234567890ab_student-submit-uid)
+  // so that submitPayment's publicId check passes before the !db guard.
+  const validBody = {
+    paymentId: 'paytest1234567890ab',
+    methodId: 'telebirr',
+    receiptUrl: 'https://res.cloudinary.com/akf6jjjd/image/upload/v1/ethiosmart/payment-receipts/paytest1234567890ab_student-submit-uid.jpg',
+    receiptPublicId: 'ethiosmart/payment-receipts/paytest1234567890ab_student-submit-uid',
+    amountPaid: 500,
+    discountCode: '',
+  };
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+
+    // Mock the local store so submission writes succeed without real file I/O.
+    const localStore = await import('./local-store.js');
+    vi.spyOn(localStore, 'getLocalPayments').mockReturnValue([]);
+    vi.spyOn(localStore, 'saveLocalPayments').mockImplementation(() => {});
+    vi.spyOn(localStore, 'getLocalAccounts').mockReturnValue({});
+    vi.spyOn(localStore, 'saveLocalAccounts').mockImplementation(() => {});
+    vi.spyOn(localStore, 'getLocalPaymentSettings').mockReturnValue({
+      enabled: true,
+      mode: 'production',
+      priceEtb: 500,
+      paymentMethods: [{ id: 'telebirr', name: 'Telebirr', enabled: true, accountName: '', accountNumber: '' }],
+      discounts: { codes: [], selectedUsers: [], promotions: [] },
+      freeAccess: { enabled: true, freeChaptersPerSubject: 1, freeExamAttempts: 1, freeNotesCount: 1, freeChapterIds: [], freeExamIds: [], freeNoteIds: [] },
+      support: { inApp: true },
+      instructions: '',
+      currency: 'ETB',
+    });
+
+    // Mock verifyCloudinaryReceipt in payment-shared to skip real HTTP fetch.
+    const paymentShared = await import('./payment-shared.js');
+    vi.spyOn(paymentShared, 'verifyCloudinaryReceipt').mockResolvedValue({
+      fingerprint: 'abc123fingerprint',
+      contentType: 'image/jpeg',
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('succeeds in development when db is null (no Firebase Admin configured)', async () => {
+    process.env.NODE_ENV = 'development';
+
+    const result = await submitPayment(
+      null as any, mockAdmin, UID, studentProfile, validBody
+    );
+
+    expect(result.paymentId).toBe(validBody.paymentId);
+    expect(result.status).toBe('Pending');
+
+    // Local store must have been written.
+    const localStore = await import('./local-store.js');
+    expect(localStore.saveLocalPayments).toHaveBeenCalledOnce();
+    expect(localStore.saveLocalAccounts).toHaveBeenCalledOnce();
+
+    process.env.NODE_ENV = 'test';
+  });
+
+  it('throws 503 in production when db is null', async () => {
+    process.env.NODE_ENV = 'production';
+
+    try {
+      await submitPayment(null as any, mockAdmin, UID, studentProfile, validBody);
+      expect.fail('Should have thrown');
+    } catch (thrown: any) {
+      expect(thrown).toBeInstanceOf(ApiError);
+      expect(thrown.status).toBe(503);
+      expect(thrown.code).toBe('unavailable');
+    } finally {
+      process.env.NODE_ENV = 'test';
+    }
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// reviewPayment — db=null guard regression suite (admin approval fix)
+//
+// The !db guard in reviewPayment was unconditional: it threw 503 in both
+// production AND development when no Firebase Admin service account was
+// configured.  This made admin payment approval impossible in local dev.
+//
+// Fix: in production, still throw 503. In development with db=null, run
+// the approval directly against the local JSON store.
+// ─────────────────────────────────────────────────────────────────────────────
+describe('reviewPayment — db=null guard (admin approval fix)', () => {
+  const mockAdmin = {
+    firestore: {
+      FieldValue: {
+        serverTimestamp: () => new Date(),
+        delete: () => ({}),
+      },
+    },
+  } as any;
+
+  const adminProfile = {
+    email: 'admin@test.com',
+    role: 'admin',
+    permissions: { managePayments: true },
+    fullName: 'Test Admin',
+  };
+
+  const PAYMENT_ID = 'review-guard-pay-001';
+  const STUDENT_UID = 'student-review-uid';
+
+  const pendingPayment = {
+    paymentId: PAYMENT_ID,
+    userId: STUDENT_UID,
+    status: 'Pending',
+    methodId: 'telebirr',
+    amountPaidEtb: 500,
+    submittedAt: new Date().toISOString(),
+  };
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+
+    const localStore = await import('./local-store.js');
+    vi.spyOn(localStore, 'getLocalPayments').mockReturnValue([{ ...pendingPayment }]);
+    vi.spyOn(localStore, 'saveLocalPayments').mockImplementation(() => {});
+    vi.spyOn(localStore, 'getLocalAccounts').mockReturnValue({});
+    vi.spyOn(localStore, 'saveLocalAccounts').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    process.env.NODE_ENV = 'test';
+  });
+
+  it('approves a payment in development when db is null', async () => {
+    process.env.NODE_ENV = 'development';
+
+    const result = await reviewPayment(null as any, mockAdmin, 'admin-uid', adminProfile, {
+      paymentId: PAYMENT_ID,
+      decision: 'Approved',
+      reason: undefined,
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.status).toBe('Approved');
+
+    const localStore = await import('./local-store.js');
+
+    // Payment record must be updated.
+    expect(localStore.saveLocalPayments).toHaveBeenCalledOnce();
+    const [savedPayments] = (localStore.saveLocalPayments as any).mock.calls[0];
+    const saved = savedPayments.find((p: any) => p.paymentId === PAYMENT_ID);
+    expect(saved.status).toBe('Approved');
+    expect(saved.reviewedBy).toBe('admin-uid');
+    expect(saved.reviewerName).toBe('Test Admin');
+    expect(saved.rejectionReason).toBeNull();
+
+    // Account must be updated with lifetime access.
+    expect(localStore.saveLocalAccounts).toHaveBeenCalledOnce();
+    const [savedAccounts] = (localStore.saveLocalAccounts as any).mock.calls[0];
+    const account = savedAccounts[STUDENT_UID];
+    expect(account.paymentStatus).toBe('Approved');
+    expect(account.lastPaymentId).toBe(PAYMENT_ID);
+    expect(account.pendingPaymentId).toBeNull();
+    expect(account.paymentAccess?.lifetime).toBe(true);
+    expect(account.paymentAccess?.source).toBe('payment');
+    expect(account.paymentAccess?.paymentId).toBe(PAYMENT_ID);
+    expect(typeof account.paymentAccess?.grantedAt).toBe('string');
+  });
+
+  it('rejects a payment in development when db is null', async () => {
+    process.env.NODE_ENV = 'development';
+
+    const result = await reviewPayment(null as any, mockAdmin, 'admin-uid', adminProfile, {
+      paymentId: PAYMENT_ID,
+      decision: 'Rejected',
+      reason: 'Receipt is blurry.',
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.status).toBe('Rejected');
+
+    const localStore = await import('./local-store.js');
+    const [savedPayments] = (localStore.saveLocalPayments as any).mock.calls[0];
+    const saved = savedPayments.find((p: any) => p.paymentId === PAYMENT_ID);
+    expect(saved.status).toBe('Rejected');
+    expect(saved.rejectionReason).toBe('Receipt is blurry.');
+
+    const [savedAccounts] = (localStore.saveLocalAccounts as any).mock.calls[0];
+    const account = savedAccounts[STUDENT_UID];
+    expect(account.paymentStatus).toBe('Rejected');
+    // No lifetime access granted on rejection.
+    expect(account.paymentAccess).toBeUndefined();
+  });
+
+  it('throws 503 in production when db is null', async () => {
+    process.env.NODE_ENV = 'production';
+
+    try {
+      await reviewPayment(null as any, mockAdmin, 'admin-uid', adminProfile, {
+        paymentId: PAYMENT_ID,
+        decision: 'Approved',
+        reason: undefined,
+      });
+      expect.fail('Should have thrown');
+    } catch (thrown: any) {
+      expect(thrown).toBeInstanceOf(ApiError);
+      expect(thrown.status).toBe(503);
+      expect(thrown.code).toBe('unavailable');
+    }
+
+    // Local store must NOT be touched in production.
+    const localStore = await import('./local-store.js');
+    expect(localStore.saveLocalPayments).not.toHaveBeenCalled();
+    expect(localStore.saveLocalAccounts).not.toHaveBeenCalled();
+  });
+
+  it('throws 404 when payment ID is not found in local store', async () => {
+    process.env.NODE_ENV = 'development';
+
+    const localStore = await import('./local-store.js');
+    vi.spyOn(localStore, 'getLocalPayments').mockReturnValue([]); // empty store
+
+    try {
+      await reviewPayment(null as any, mockAdmin, 'admin-uid', adminProfile, {
+        paymentId: 'nonexistent-payment-id',
+        decision: 'Approved',
+        reason: undefined,
+      });
+      expect.fail('Should have thrown');
+    } catch (thrown: any) {
+      expect(thrown).toBeInstanceOf(ApiError);
+      expect(thrown.status).toBe(404);
+      expect(thrown.code).toBe('not-found');
+    }
+  });
+
+  it('throws 412 when the payment is already approved (not Pending)', async () => {
+    process.env.NODE_ENV = 'development';
+
+    const localStore = await import('./local-store.js');
+    vi.spyOn(localStore, 'getLocalPayments').mockReturnValue([
+      { ...pendingPayment, status: 'Approved' },
+    ]);
+
+    try {
+      await reviewPayment(null as any, mockAdmin, 'admin-uid', adminProfile, {
+        paymentId: PAYMENT_ID,
+        decision: 'Approved',
+        reason: undefined,
+      });
+      expect.fail('Should have thrown');
+    } catch (thrown: any) {
+      expect(thrown).toBeInstanceOf(ApiError);
+      expect(thrown.status).toBe(412);
+      expect(thrown.code).toBe('failed-precondition');
+    }
   });
 });

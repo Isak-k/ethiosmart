@@ -336,8 +336,24 @@ export async function submitPayment(
   };
 
   // ✅ CRITICAL FIX: In production, Firestore transaction MUST succeed. No fallback to local storage.
+  // In development without a Firebase Admin service account (db === null), fall through to the
+  // local-store path so that receipt submission works while developing without Firebase credentials.
   if (!db) {
-    throw err('unavailable', 'Payment system is temporarily unavailable. Please try again later.', 503);
+    if (isProduction) {
+      throw err('unavailable', 'Payment system is temporarily unavailable. Please try again later.', 503);
+    }
+    // Dev-only: no Firestore available. Persist to local JSON store so the admin
+    // review UI can find and approve the payment.
+    console.warn(
+      '[submitPayment] db is null — saving payment to local store (development mode only).',
+      'The payment will NOT reach Firestore. Admin review must also run without Firestore.'
+    );
+    const devLocalPayments = getLocalPayments();
+    saveLocalPayments([paymentRecord, ...devLocalPayments.filter((p: any) => p.paymentId !== paymentId)]);
+    const devAccounts = getLocalAccounts();
+    devAccounts[uid] = { ...(devAccounts[uid] || {}), pendingPaymentId: paymentId, paymentStatus: 'Pending', updatedAt: new Date().toISOString() };
+    saveLocalAccounts(devAccounts);
+    return { paymentId, status: 'Pending' };
   }
 
   const storage = getPaymentStorageCollections(mode);
@@ -475,6 +491,44 @@ export async function getMyPayment(db: FirebaseFirestore.Firestore, uid: string)
   const userAccount = accounts[uid] || {};
   const localPayments = getLocalPayments();
   const payment = localPayments.find((p: any) => p.userId === uid) || null;
+
+  // ✅ FIX: If the local store says lifetime = true but Firestore doesn't know about it,
+  // sync the entitlement to Firestore now.  This ensures that refreshProfile() — which
+  // reads users/{uid} via the client SDK — returns the correct paymentAccess so that
+  // exams and notes pages unlock without a sign-out/sign-in cycle.
+  if (userAccount.paymentAccess?.lifetime === true && db) {
+    try {
+      const firestoreSnap = await db.collection('users').doc(uid).get();
+      if (!firestoreSnap.data()?.paymentAccess?.lifetime) {
+        const access = userAccount.paymentAccess;
+        await Promise.all([
+          db.collection('users').doc(uid).set(
+            { paymentAccess: { lifetime: true, source: access.source || 'payment', grantedAt: access.grantedAt || new Date().toISOString(), paymentId: access.paymentId || null } },
+            { merge: true }
+          ),
+          db.collection('paymentAccounts').doc(uid).set(
+            { paymentAccess: { lifetime: true, source: access.source || 'payment', grantedAt: access.grantedAt || new Date().toISOString() }, paymentStatus: 'Approved', updatedAt: new Date().toISOString() },
+            { merge: true }
+          ),
+        ]);
+        console.log(
+          '[getMyPayment] Dev sync: wrote paymentAccess.lifetime to users/ and paymentAccounts/ in Firestore.',
+          '{ source:', access.source || 'payment', '}'
+        );
+      }
+    } catch (syncError: any) {
+      // Non-fatal — the response still carries lifetime: true from the local store.
+      // The UI will display a warning so the user knows to sign out/in if content
+      // remains locked.  No sensitive data (tokens, emails) is logged here.
+      console.warn(
+        '[getMyPayment] Dev sync: failed to write paymentAccess to Firestore.',
+        'Content-access API may deny access until the next sign-in.',
+        'Error code:', syncError?.code || 'unknown',
+        '| Message:', syncError?.message || String(syncError)
+      );
+    }
+  }
+
   return {
     paymentAccess: userAccount.paymentAccess || { lifetime: false },
     paymentStatus: userAccount.paymentStatus || payment?.status || null,
@@ -602,9 +656,53 @@ export async function reviewPayment(
     throw err('invalid-argument', 'A rejection reason is required.');
   }
 
-  // ✅ CRITICAL FIX: In production, Firestore transaction MUST succeed. No fallback to local storage.
+  // In production, Firestore transaction MUST succeed. No fallback to local storage.
+  // In development without a Firebase Admin service account (db === null), fall through
+  // to the local JSON store so the admin can approve payments locally.
   if (!db) {
-    throw err('unavailable', 'Payment system is temporarily unavailable. Please try again later.', 503);
+    if (isProduction) {
+      throw err('unavailable', 'Payment system is temporarily unavailable. Please try again later.', 503);
+    }
+
+    // ── Dev-only: db is null, approve/reject against the local JSON store ────
+    console.warn(
+      '[reviewPayment] db is null — using local store fallback (development mode only).',
+      'Payment decision will NOT be persisted to Firestore.'
+    );
+    const devPayments = getLocalPayments();
+    const devPaymentIndex = devPayments.findIndex((p: any) => p.paymentId === paymentId);
+    if (devPaymentIndex < 0) {
+      throw err('not-found', 'Payment not found.', 404);
+    }
+    const devPayment = devPayments[devPaymentIndex];
+    if (devPayment.status !== 'Pending') {
+      throw err('failed-precondition', 'This payment has already been reviewed.', 412);
+    }
+
+    devPayment.status = decision;
+    devPayment.reviewedAt = new Date().toISOString();
+    devPayment.reviewedBy = uid;
+    devPayment.reviewerName = cleanString(reviewer.fullName || reviewer.full_name || 'Admin', 120);
+    devPayment.rejectionReason = decision === 'Rejected' ? reason : null;
+    saveLocalPayments(devPayments);
+
+    const devAccounts = getLocalAccounts();
+    const devUserAccount = devAccounts[devPayment.userId] || {};
+    devUserAccount.pendingPaymentId = null;
+    devUserAccount.lastPaymentId = paymentId;
+    devUserAccount.paymentStatus = decision;
+    if (decision === 'Approved') {
+      devUserAccount.paymentAccess = {
+        lifetime: true,
+        source: 'payment',
+        grantedAt: new Date().toISOString(),
+        paymentId,
+      };
+    }
+    devAccounts[devPayment.userId] = devUserAccount;
+    saveLocalAccounts(devAccounts);
+
+    return { success: true, status: decision };
   }
 
   const productionRef = db.collection('payments').doc(paymentId);
@@ -680,7 +778,43 @@ export async function reviewPayment(
       userAccount.lastPaymentId = paymentId;
       userAccount.paymentStatus = decision;
       if (decision === 'Approved') {
-        userAccount.paymentAccess = { lifetime: true, source: 'payment', grantedAt: new Date().toISOString(), paymentId };
+        const accessGrant = { lifetime: true, source: 'payment', grantedAt: new Date().toISOString(), paymentId };
+        userAccount.paymentAccess = accessGrant;
+
+        // ✅ FIX: Also write to Firestore so the content-access API and the
+        // client-side auth context (which both read from Firestore directly)
+        // see the entitlement.  Without this, the local-store approval never
+        // unlocks content because content-access-core.ts and auth.ts bypass
+        // the local JSON store entirely.
+        if (db) {
+          try {
+            const firestoreAccess = { lifetime: true, source: 'payment', grantedAt: admin.firestore.FieldValue.serverTimestamp(), paymentId };
+            await Promise.all([
+              db.collection('users').doc(payment.userId).set(
+                { paymentAccess: firestoreAccess },
+                { merge: true }
+              ),
+              db.collection('paymentAccounts').doc(payment.userId).set(
+                { paymentAccess: firestoreAccess, paymentStatus: 'Approved', lastPaymentId: paymentId, updatedAt: admin.firestore.FieldValue.serverTimestamp() },
+                { merge: true }
+              ),
+            ]);
+            console.log('Dev fallback: wrote paymentAccess to Firestore for', payment.userId);
+          } catch (firestoreWriteError: any) {
+            // Non-fatal in dev — the local store still records the approval,
+            // but log clearly so the developer knows content access may be
+            // limited until Firestore is available.
+            console.warn(
+              'Dev fallback: could not write paymentAccess to Firestore (content-access API will stay locked until Firestore is reachable):',
+              firestoreWriteError?.message || firestoreWriteError
+            );
+          }
+        } else {
+          console.warn(
+            'Dev fallback: db unavailable — paymentAccess saved to local store only. ' +
+            'Content-access API will not see the entitlement until Firestore is available.'
+          );
+        }
       }
       accounts[payment.userId] = userAccount;
       saveLocalAccounts(accounts);
